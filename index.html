@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+  <title>VOXEL AR - WebXR & MediaPipe</title>
+  
+  <style>
+    /* Estilos base y de reseteo */
+    body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background-color: #000;
+      font-family: 'Courier New', Courier, monospace;
+      color: #00ffff;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    /* Contenedor UI superpuesto encima de ThreeJS/AR */
+    #ui-container {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      pointer-events: none; /* Permite clicks a través de la UI para la AR */
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-sizing: border-box;
+      padding: 20px;
+    }
+
+    /* Encabezado */
+    h1 {
+      margin: 0;
+      font-size: 24px;
+      text-shadow: 0 0 10px #00ffff;
+      letter-spacing: 2px;
+    }
+
+    .status-panel {
+      background: rgba(0, 0, 0, 0.6);
+      border: 1px solid #00ffff;
+      padding: 10px;
+      border-radius: 8px;
+      margin-top: 10px;
+      font-size: 14px;
+      max-width: 300px;
+      box-shadow: 0 0 10px rgba(0, 255, 255, 0.3);
+    }
+
+    #status-text {
+      color: #ff00ff;
+      margin-bottom: 5px;
+      font-weight: bold;
+      text-shadow: 0 0 5px #ff00ff;
+    }
+
+    /* Botón de Entrada AR personalizado (ThreeJS ARButton lo oculta si no usamos dom-overlay) */
+    /* Configuraremos WebXR con domOverlay apuntando al ui-container */
+    #ARButton {
+      pointer-events: auto !important; /* Habilitar click para botones */
+      background: linear-gradient(45deg, #00ffff, #0088ff) !important;
+      color: #000 !important;
+      border: none !important;
+      border-radius: 20px !important;
+      font-weight: bold !important;
+      box-shadow: 0 0 20px #00ffff !important;
+      font-family: 'Courier New', monospace !important;
+      transition: transform 0.2s, box-shadow 0.2s !important;
+    }
+    
+    #ARButton:active {
+      transform: scale(0.95) !important;
+    }
+
+    /* Video Oculto para alimentar MediaPipe (el usuario ve el fondo de WebXR) */
+    #video-feed {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+
+  <!-- MAPA DE IMPORTACIÓN PARA THREE.JS (CDN Oficial última versión estable) -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <!-- MEDIAPIPE HANDS CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+</head>
+
+<body>
+  <!-- Contenedor DOM Overlay para la sesión de WebXR -->
+  <div id="ui-container">
+    <div>
+      <h1>VOXEL AR</h1>
+      <div class="status-panel">
+        <div id="status-text">Iniciando módulos...</div>
+        <div>✦ <strong>Pellizco (Mano Dominante):</strong> Dibujar</div>
+        <div>✦ <strong>Puño (Mano Secundaria):</strong> Transformar</div>
+        <div>✦ <strong>Palmas Abiertas:</strong> Borrar todo</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Video origen para el MediaPipe tracking (no visible para el usuario) -->
+  <video id="video-feed" playsinline autoplay muted></video>
+
+  <!-- LÓGICA PRINCIPAL (Toda condensada en módulo Vanilla JS) -->
+  <script type="module">
+    import * as THREE from 'three';
+    import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+    // ──────────────────────────────────────────────────────────────────
+    // 1. ESTADO GLOBAL DE LA APLICACIÓN
+    // ──────────────────────────────────────────────────────────────────
+    const state = {
+      handsData: null,          // Últimos resultados crudos de MediaPipe
+      isARActive: false,        // ¿Estamos en la sesión WebXR Inmersiva?
+      voxelGroup: null,         // Grupo de ThreeJS que contiene todos los cubos
+      skeletonLines: [],        // Arreglo de lineas para dibujar el esqueleto
+      skeletonPoints: [],       // Arreglo de puntos para uniones clave
+      lastVoxelPos: new THREE.Vector3(1000, 1000, 1000), // Para dibujar estelas continuas
+      lastSecHandWrist: null,   // Posición anterior del puño (para traslación)
+      lastSecHandMid: null,     // Posición relativa del puño (para rotación)
+      clearSequenceFrames: 0    // Contador para el borrado con dos palmas
+    };
+
+    const statusEl = document.getElementById('status-text');
+
+    // Configuración mágica (Magic Numbers)
+    const CONST = {
+      VOXEL_SIZE: 0.02,         // 2 cm por voxel en el mundo real (ideal MR)
+      DRAW_DIST_THRESHOLD: 0.025, // Distancia mínima para acoplar el siguiente voxel
+      PINCH_DIST: 0.05,         // Tolerancia 2D para pellizcar
+      FIST_DIST: 0.15,          // Distancia media mínima puntas-muñeca para ser "puño cerrado"
+      PALM_OPEN_DIST: 0.28,     // Distancia media mínima puntas-muñeca para ser "palma abierta"
+      CLEAR_TIME: 1.0,          // Segundos requeridos de palmas abiertas para borrar
+      PROJECT_DEPTH: 0.4        // Base: Dibujar 40cm delante de la cámara
+    };
+
+    // ──────────────────────────────────────────────────────────────────
+    // 2. CONFIGURACIÓN DE THREE.JS Y WEBXR
+    // ──────────────────────────────────────────────────────────────────
+    
+    // El renderizador con WebXR habilitado y alpha para el fondo de cámara
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.xr.enabled = true; // Activar el modo API de WebXR Device
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+
+    // La cámara en WebXR es desplazada y rotada automáticamente por el headset/teléfono
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+
+    // Iluminación para dar realismo a los Vóxeles
+    const ambientLight = new THREE.AmbientLight(0x404040, 2); 
+    scene.add(ambientLight);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 2.5);
+    dirLight.position.set(2, 5, 2);
+    scene.add(dirLight);
+
+    // Grupos
+    state.voxelGroup = new THREE.Group();
+    scene.add(state.voxelGroup);
+
+    // Configuración del botón de entrada AR con DOM Overlay para mantener la UI
+    // Esto es CLAVE para que WebXR no oculte la interfaz de usuario en móvil.
+    document.body.appendChild(
+      ARButton.createButton(renderer, { 
+        requiredFeatures: ['local-floor'], 
+        optionalFeatures: ['dom-overlay'],
+        domOverlay: { root: document.getElementById('ui-container') }
+      })
+    );
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Detectar entrada y salida de WebXR
+    renderer.xr.addEventListener('sessionstart', () => {
+      state.isARActive = true;
+      statusEl.textContent = "AR Activa - ¡Busca tus manos!";
+    });
+    renderer.xr.addEventListener('sessionend', () => {
+      state.isARActive = false;
+      statusEl.textContent = "AR Terminada";
+    });
+
+    // ──────────────────────────────────────────────────────────────────
+    // 3. MATEMÁTICAS AVANZADAS DE UNPROJECTION (EXPLICADAS EN DETALLE)
+    // ──────────────────────────────────────────────────────────────────
+    /**
+     * get3DPosition
+     * 
+     * TRANSFORMA COORDENADAS: MediaPipe 2D -> WebXR 3D Real (Mundo físico).
+     * 
+     * @param {Object} lm - Objeto Landmark de MediaPipe {x, y, z}.
+     * @returns {THREE.Vector3} - Coordenada física 3D en la sala del usuario (SLAM).
+     * 
+     * Matemáticas:
+     * 1. MediaPipe da Y con 0 arriba y 1 abajo. Three.JS en NDC usa -1 a 1, con 1 arriba.
+     *    -> nx = (lm.x * 2) - 1; (X normalizado a pantalla)
+     *    -> ny = -(lm.y * 2) + 1; (Y invertida y normalizada a pantalla)
+     * 2. Creamos un vector 3D `(nx, ny, 0.5)` que representa un punto en la pantalla virtual.
+     * 3. `unproject(camera)` aplica matemáticamente la inversa de la Matriz Generadora (Projection Matrix)
+     *    y de la Matriz de Vista (Transform/World Matrix) que proporciona el sensor de tracking de WebXR.
+     *    Como resultado saca el punto 3D absoluto en tu salón/oficina apuntando desde el lente.
+     * 4. Calculamos un rayo direccional desde el lente hasta ese punto.
+     * 5. Escalamos (alargamos) ese rayo a unos 40 cm fijos fijos de distancia (CONST.PROJECT_DEPTH).
+     * 6. Sumamos el valor 'Z' del landmark de MediaPipe para modular sutilmente el volumen
+     *    del esqueleto y simular su profundidad real (SLAM/World Locked).
+     */
+    function get3DPosition(lm) {
+      if (!state.isARActive) return new THREE.Vector3(); // Para evitar basura
+
+      // MediaPipe: x asume que el input está crudo (front/back modificado en cámara).
+      // En cámara trasera, las coordenadas son directas (no espejo).
+      const nx = (lm.x * 2) - 1;
+      const ny = -(lm.y * 2) + 1;
+
+      // Generar rayo en Normalized Device Coordinates (NDC) a profundidad .5 (mitad camara cercana/lejana)
+      const vector = new THREE.Vector3(nx, ny, 0.5);
+
+      // ¡Magia espacial! Desproyectar usando la posición real y rotación física en XR.
+      vector.unproject(camera);
+
+      // Calcular orientación de rayo normalizada
+      const rayDirection = vector.sub(camera.position).normalize();
+
+      // Ajuste de profundidad (profundidad base de 40cm, con el relieve z microscópico de MediaPipe)
+      const dynamicDist = CONST.PROJECT_DEPTH + (lm.z * 1.5);
+
+      // Mudar el rayo hasta esa profundidad relativa a la cámara
+      return camera.position.clone().add(rayDirection.multiplyScalar(dynamicDist));
+    }
+
+
+    // ──────────────────────────────────────────────────────────────────
+    // 4. GENERACIÓN HOLÓGRAFICA DEL ESQUELETO MUNDIAL (HUD 3D)
+    // ──────────────────────────────────────────────────────────────────
+    const SKELETON_CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,4],        // pulgar
+      [0,5],[5,6],[6,7],[7,8],        // Índice
+      [0,9],[9,10],[10,11],[11,12],   // Medio
+      [0,13],[13,14],[14,15],[15,16], // Anular
+      [0,17],[17,18],[18,19],[19,20], // Meñique
+      [5,9],[9,13],[13,17]            // Palmera superior
+    ];
+    
+    // Grupo visual que reconstruiremos en 3D en tiempo real (sobrepuesto, pero vivo en WebXR)
+    const skeletonVisualGroup = new THREE.Group();
+    scene.add(skeletonVisualGroup);
+    
+    // Inicializar materiales de neón espacial (Cyan)
+    const lineMaterial = new THREE.LineBasicMaterial({ color: 0x00ffff, linewidth: 3, transparent: true, opacity: 0.8 });
+    const pointMaterial = new THREE.MeshBasicMaterial({ color: 0xff00ff });
+
+    // Instanciar pool de puntos y lineas para 2 manos (42 puntos, 42 lineas)
+    for (let h = 0; h < 2; h++) {
+      for (let i = 0; i < 21; i++) {
+        // Esferas en las articulaciones
+        const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.003, 8, 8), pointMaterial);
+        skeletonVisualGroup.add(sphere);
+        state.skeletonPoints.push(sphere);
+      }
+      for (let c = 0; c < 21; c++) {
+        // Líneas óseas con buffer dinámico
+        const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+        const line = new THREE.Line(geo, lineMaterial);
+        skeletonVisualGroup.add(line);
+        state.skeletonLines.push({ mesh: line, idx: h }); // vincular al index de la mano
+      }
+    }
+
+    function renderSkeleton() {
+      // Esconder todo primero (limpieza de frame muerto)
+      state.skeletonPoints.forEach(p => p.visible = false);
+      state.skeletonLines.forEach(l => l.mesh.visible = false);
+
+      if (!state.handsData || !state.isARActive) return;
+
+      let pointOffset = 0;
+      let lineOffset = 0;
+
+      state.handsData.forEach((landmarks) => {
+        // Mapear Coordenadas 3D absolutas usando unprojection math anterior
+        const jointPositionsRealWorld = landmarks.map(lm => get3DPosition(lm));
+
+        // Dibujar bolas
+        jointPositionsRealWorld.forEach((pos, idx) => {
+          if (pointOffset < state.skeletonPoints.length) {
+            state.skeletonPoints[pointOffset].position.copy(pos);
+            state.skeletonPoints[pointOffset].visible = true;
+            pointOffset++;
+          }
+        });
+
+        // Dibujar huesos (actualizando los buffers the geometria en memoria GPU)
+        SKELETON_CONNECTIONS.forEach((pair) => {
+          if (lineOffset < state.skeletonLines.length) {
+            const posA = jointPositionsRealWorld[pair[0]];
+            const posB = jointPositionsRealWorld[pair[1]];
+            
+            const positionAttribute = state.skeletonLines[lineOffset].mesh.geometry.getAttribute('position');
+            positionAttribute.setXYZ(0, posA.x, posA.y, posA.z);
+            positionAttribute.setXYZ(1, posB.x, posB.y, posB.z);
+            positionAttribute.needsUpdate = true;
+            
+            state.skeletonLines[lineOffset].mesh.visible = true;
+            lineOffset++;
+          }
+        });
+      });
+    }
+
+    // ──────────────────────────────────────────────────────────────────
+    // 5. DETECCIÓN DE GESTOS NEURONALES (Matemáticas relativas espaciales)
+    // ──────────────────────────────────────────────────────────────────
+    
+    // Helper: Distancia media entre puntas (8,12,16,20) y la muñeca (0)
+    function getAverageTipWristDistance(landmarks) {
+      let sum = 0;
+      const wrist = landmarks[0];
+      [8, 12, 16, 20].forEach(tip => {
+        sum += Math.hypot(landmarks[tip].x - wrist.x, landmarks[tip].y - wrist.y);
+      });
+      return sum / 4;
+    }
+
+    // ¿Es un Puño? (Las puntas de los dedos están cerca de la muñeca)
+    function isFist(landmarks) {
+      return getAverageTipWristDistance(landmarks) < CONST.FIST_DIST;
+    }
+
+    // ¿Están las manos planas/abiertas? (Puntas lejos de la muñeca)
+    function isOpenPalm(landmarks) {
+      return getAverageTipWristDistance(landmarks) > CONST.PALM_OPEN_DIST;
+    }
+
+    // ¿Está pellizcando índice con pulgar? (Distancia Euclidiana 2D)
+    function isPinching(landmarks) {
+      const tip = landmarks[8];
+      const thumb = landmarks[4];
+      return Math.hypot(tip.x - thumb.x, tip.y - thumb.y) < CONST.PINCH_DIST;
+    }
+
+    // Separar mano izquierda/derecha.
+    // Usamos heurística heurística simple o etiquetas de MediaPipe:
+    function analyzeHands() {
+      if (!state.handsData || state.handsData.length === 0) return { dom: null, sec: null };
+      
+      let dom = state.handsData[0]; // Asumir la primera es la primaria
+      let sec = state.handsData[1] || null; // La segunda (si hay)
+
+      // Nota: Idealmente iterar labels.
+      return { dom, sec };
+    }
+
+
+    // ──────────────────────────────────────────────────────────────────
+    // 6. MOTOR LÓGICO DE LA APLICACIÓN (FRAME LOOP EN WEBXR)
+    // ──────────────────────────────────────────────────────────────────
+    const neonColors = [0x00ffff, 0xff00ff, 0x00ff88, 0xffff00];
+
+    function applyGesturesLogic() {
+      if (!state.isARActive) return;
+
+      const { dom, sec } = analyzeHands();
+      let doingAction = false;
+
+      // -- A. Gesto de Borrado (Dos Manos Abiertas) --
+      if (dom && sec && isOpenPalm(dom) && isOpenPalm(sec)) {
+        state.clearSequenceFrames++;
+        statusEl.textContent = `Borrando sistema: ${Math.floor((state.clearSequenceFrames / 60)*100)}%`;
+        if (state.clearSequenceFrames > 60 * CONST.CLEAR_TIME) { // A 60 FPS
+          while (state.voxelGroup.children.length > 0) {
+            const child = state.voxelGroup.children[0];
+            child.geometry.dispose();
+            child.material.dispose();
+            state.voxelGroup.remove(child);
+          }
+          statusEl.textContent = "¡ESPACIO LIMPIADO!";
+          state.clearSequenceFrames = 0;
+        }
+        return; // Detener chequeos de dibujos este frame si borramos
+      } else {
+        state.clearSequenceFrames = 0; // abortar si las cierras
+      }
+
+      // -- B. Gesto Creador Principal (Pellizco, Dibujar Estela SLAM) --
+      if (dom && isPinching(dom)) {
+        doingAction = true;
+        statusEl.textContent = "✦ DIBUJANDO VOXELS ✦";
+
+        // Punto 3D a la mitad de los dos dedos
+        const midPoint2D = {
+          x: (dom[8].x + dom[4].x) / 2,
+          y: (dom[8].y + dom[4].y) / 2,
+          z: (dom[8].z + dom[4].z) / 2
+        };
+        const spawnPos3D = get3DPosition(midPoint2D);
+
+        // Si se movió lo suficiente del último dibujo, inserta persistente
+        if (spawnPos3D.distanceTo(state.lastVoxelPos) > CONST.DRAW_DIST_THRESHOLD) {
+          const color = neonColors[Math.floor(Math.random() * neonColors.length)];
+          const mat = new THREE.MeshStandardMaterial({ 
+            color: color, 
+            roughness: 0.1, 
+            metalness: 0.8,
+            emissive: color,
+            emissiveIntensity: 0.4
+          });
+          const geo = new THREE.BoxGeometry(CONST.VOXEL_SIZE, CONST.VOXEL_SIZE, CONST.VOXEL_SIZE);
+          const voxel = new THREE.Mesh(geo, mat);
+          
+          voxel.position.copy(spawnPos3D);
+          // Orientar ligeramente de forma estética
+          voxel.rotation.set(Math.random(), Math.random(), 0); 
+          
+          state.voxelGroup.add(voxel);
+          state.lastVoxelPos.copy(spawnPos3D);
+        }
+      } else if (dom) {
+        state.lastVoxelPos.set(1000,1000,1000); // Rompe la estela
+      }
+
+      // -- C. Transformador de Creaciones (Trasladarlo por los aires) --
+      if (sec && isFist(sec)) {
+        doingAction = true;
+        statusEl.textContent = "↻ DESPLAZANDO MATERIA ↻";
+        
+        // Rastreo del nudo principal (muñeca en 3D)
+        const currentWrist3D = get3DPosition(sec[0]);
+
+        if (state.lastSecHandWrist) {
+          // Delta vectorial del movimiento entre este frame y el previo en mundo Real (SLAM delta)
+          const deltaMove = currentWrist3D.clone().sub(state.lastSecHandWrist);
+          
+          // Aplicar la traslación espacial mundial y multiplicar x5 para girar la figura también
+          state.voxelGroup.position.add(deltaMove);
+          state.voxelGroup.rotation.y += deltaMove.x * 5; 
+          state.voxelGroup.rotation.x += deltaMove.y * 5;
+        }
+        state.lastSecHandWrist = currentWrist3D.clone();
+      } else {
+        state.lastSecHandWrist = null;
+      }
+
+      if (!doingAction && statusEl.textContent !== "AR Activa - ¡Busca tus manos!") {
+         statusEl.textContent = "Rastreando. Realice su gesto.";
+      }
+    }
+
+
+    // El Ciclo Maestro de ThreeJS y WebXR
+    renderer.setAnimationLoop(() => {
+      // 1. Dibujar feedback holográfico
+      renderSkeleton();
+      // 2. Procesar motor lógico
+      applyGesturesLogic();
+      // 3. Renderizar vista de cámara en XR + Objetos AR Virtuales
+      renderer.render(scene, camera);
+    });
+
+    // ──────────────────────────────────────────────────────────────────
+    // 7. ARRANQUE DE MEDIAPIPE HANDS (Alimenta todo lo demás asíncronamente)
+    // ──────────────────────────────────────────────────────────────────
+    const videoElem = document.getElementById('video-feed');
+    
+    // Objeto principal Hands (Acelerado a la máxima precisión si puede tu móvil)
+    const handsScanner = new window.Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${file}`
+    });
+    handsScanner.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1, // Full Model para una Z precisa
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+
+    // Callback donde Mediapipe deposita las coordenadas Frame a Frame (asíncrono via RequestAnimationFrame)
+    handsScanner.onResults((res) => {
+      state.handsData = res.multiHandLandmarks;
+    });
+
+    // Encendido de la tubería de Video -> MediaPipe mediante utilidades API
+    let cameraStream = null;
+    navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: 'environment', // CLAVE: Usar la cámara de la calle, no la selfie
+        width: { ideal: 640 },
+        height: { ideal: 480 }
+      }
+    }).then(stream => {
+      videoElem.srcObject = stream;
+      cameraStream = stream;
+      
+      // Ciclo de alimentación a MediaPipe al margen de WebXR
+      async function ingestFrame() {
+        if(videoElem.readyState >= 2) {
+          await handsScanner.send({ image: videoElem });
+        }
+        requestAnimationFrame(ingestFrame);
+      }
+      ingestFrame();
+      statusEl.textContent = "Iniciación Lista. Pulsa 'ENTRAR EN AR'";
+    }).catch(err => {
+      statusEl.textContent = "Error de Cámara: " + err.message;
+      statusEl.style.color = 'red';
+    });
+
+  </script>
+</body>
+</html>
